@@ -1,0 +1,9 @@
+## Interface: 16001, 11507
+## Title: |cffa070ffphantom|rGamble
+## Notes: Group gold gambling game with lifetime win/loss stats.
+## Author: phantom
+## Version: 1.0.0
+## SavedVariables: PhantomGambleDB
+## IconTexture: Interface\Icons\INV_Misc_Coin_02
+
+phantomGamble.lua
