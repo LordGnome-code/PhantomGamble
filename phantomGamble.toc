@@ -1,9 +1,8 @@
 ## Interface: 16001, 11507
-## Title: |cffa070ffphantom|rGamble
+## Title: |cffa070ffDecent|rGamble
 ## Notes: Group gold gambling game with lifetime win/loss stats.
-## Author: phantom
-## Version: 1.0.0
-## SavedVariables: PhantomGambleDB
+## Version: 1.3.0
+## SavedVariables: DecentGambleDB
 ## IconTexture: Interface\Icons\INV_Misc_Coin_02
 
-phantomGamble.lua
+DecentGamble.lua
