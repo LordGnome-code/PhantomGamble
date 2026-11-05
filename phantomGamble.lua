@@ -3,33 +3,45 @@
     Group gold gambling for World of Warcraft: Forever.
 
     How a game works:
-      1. Host sets a bet (e.g. 500g) and opens entries.
+      1. Host sets a bet (gold, or gold/silver/copper if enabled) and opens entries.
       2. Anyone in the chosen chat channel types the join word (default "1").
       3. Host closes entries; everyone does /roll <bet>.
       4. Lowest roller pays highest roller the difference between their rolls.
          Ties for highest or lowest are settled by tie-breaker re-rolls.
       5. Every result is saved to lifetime stats.
+
+    WoW Forever characters have a first and a second name. The game may show
+    either "First" or "First Second" depending on where the name comes from,
+    so every incoming name is matched against both forms (see ResolveName).
 ]]
 
 local ADDON_NAME = ...
 local PG = CreateFrame("Frame", "PhantomGambleCore")
 
 local DB, S            -- saved variables root and settings
-local PLAYER_NAME
+local PLAYER_NAME, PLAYER_GUID
 local UI = {}
 
 local PREFIX   = "[phantomGamble]"
 local COLOR    = "|cffa070ff"
-local MAX_BET  = 1000000
+local MAX_ROLL = 1000000
 local ROW_H    = 16
+local DB_VERSION = 2
 local BACKDROP_TEMPLATE = BackdropTemplateMixin and "BackdropTemplate" or nil
+
+-- Bet units: what one point on the roll is worth, in copper.
+local UNIT_ORDER = { "gold", "silver", "copper" }
+local UNIT_VALUE = { gold = 10000, silver = 100, copper = 1 }
+local UNIT_LABEL = { gold = "Gold only", silver = "Gold + Silver", copper = "Gold + Silver + Copper" }
+local UNIT_NAME  = { [10000] = "gold", [100] = "silver", [1] = "copper" }
 
 local DEFAULTS = {
     channel        = "PARTY",
     joinWord       = "1",
     leaveWord      = "-1",
-    defaultBet     = 100,
-    lastBet        = nil,
+    defaultBet     = 100,      -- gold
+    lastBetCopper  = nil,
+    betUnits       = "gold",
     countdown      = 10,
     autoJoinHost   = true,
     announceResults= true,
@@ -67,19 +79,39 @@ local function Commas(n)
     return (n < 0 and "-" or "") .. s
 end
 
-local function Gold(n) return Commas(n) .. "g" end
+-- Money(copper) -> "12g 34s 56c" (zero parts left out). colored = coin colors for UI only;
+-- chat messages must stay plain text.
+local function Money(copper, colored)
+    copper = math.floor((tonumber(copper) or 0) + 0.5)
+    local neg = copper < 0
+    copper = math.abs(copper)
+    local g, s, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+    local parts = {}
+    local gc, sc, cc, e = "", "", "", ""
+    if colored then gc, sc, cc, e = "|cffffd700", "|cffc7c7cf", "|cffeda55f", "|r" end
+    if g > 0 then table.insert(parts, Commas(g) .. gc .. "g" .. e) end
+    if s > 0 then table.insert(parts, s .. sc .. "s" .. e) end
+    if c > 0 or #parts == 0 then table.insert(parts, c .. cc .. "c" .. e) end
+    if #parts == 1 and g == 0 and s == 0 and c == 0 then parts[1] = "0" .. gc .. "g" .. e end
+    return (neg and "-" or "") .. table.concat(parts, " ")
+end
 
-local function GoldColored(n)
-    if n > 0 then return "|cff40ff40+" .. Gold(n) .. "|r"
-    elseif n < 0 then return "|cffff4040" .. Gold(n) .. "|r" end
+local function MoneyColored(n)
+    if n > 0 then return "|cff40ff40+|r" .. Money(n, true)
+    elseif n < 0 then return "|cffff4040-|r" .. Money(-n, true) end
     return "|cffcccccc0g|r"
 end
 
 local function ShortName(n)
     if not n or n == "" then return nil end
     if Ambiguate then n = Ambiguate(n, "short") end
-    return (n:gsub("%-.+$", ""))
+    n = n:gsub("%-[^%s]+$", "")      -- strip "-Realm"
+    n = strtrim(n):gsub("%s+", " ")
+    return n ~= "" and n or nil
 end
+
+local function FirstName(n) return n and n:match("^(%S+)") end
+local function IsFullName(n) return n and n:find(" ", 1, true) ~= nil end
 
 local function JoinNames(list, max)
     max = max or 8
@@ -107,6 +139,42 @@ local function ChannelAvailable(ch)
 end
 
 ---------------------------------------------------------------------------
+-- Stats storage (all money in copper)
+---------------------------------------------------------------------------
+local function NewStat()
+    return { net = 0, won = 0, lost = 0, wins = 0, losses = 0, games = 0, biggestWin = 0, biggestLoss = 0 }
+end
+
+local function GetStat(name)
+    local s = DB.stats[name]
+    if not s then s = NewStat(); DB.stats[name] = s end
+    return s
+end
+
+local function FindStatKey(name)
+    if not name then return nil end
+    if DB.stats[name] then return name end
+    local lower = name:lower()
+    for k in pairs(DB.stats) do if k:lower() == lower then return k end end
+end
+
+local function MergeStats(old, new)
+    if old == new then return false end
+    local a = DB.stats[old]
+    if not a then return false end
+    local b = GetStat(new)
+    for _, k in ipairs({ "net", "won", "lost", "wins", "losses", "games" }) do b[k] = (b[k] or 0) + (a[k] or 0) end
+    b.biggestWin  = math.max(b.biggestWin or 0, a.biggestWin or 0)
+    b.biggestLoss = math.max(b.biggestLoss or 0, a.biggestLoss or 0)
+    DB.stats[old] = nil
+    for _, h in ipairs(DB.history) do
+        if h.winner == old then h.winner = new end
+        if h.loser == old then h.loser = new end
+    end
+    return true
+end
+
+---------------------------------------------------------------------------
 -- Game state
 ---------------------------------------------------------------------------
 local game = {}
@@ -122,11 +190,13 @@ end
 local function ResetGame()
     CancelTimers()
     wipe(game)
-    game.phase   = "idle"   -- idle | entries | rolling | tiebreak
-    game.amount  = 0
-    game.players = {}
-    game.joined  = {}
-    game.rolls   = {}
+    game.phase    = "idle"   -- idle | entries | rolling | tiebreak
+    game.amount   = 0        -- roll max, in bet units
+    game.unit     = 10000    -- copper per roll point
+    game.betCopper= 0
+    game.players  = {}
+    game.joined   = {}
+    game.rolls    = {}
 end
 ResetGame()
 
@@ -141,6 +211,97 @@ end
 
 local Refresh, UpdateStatsWindow -- forward declarations
 
+---------------------------------------------------------------------------
+-- Name matching for two-part names
+---------------------------------------------------------------------------
+local function RenameInList(list, old, new)
+    if not list then return end
+    for i, n in ipairs(list) do if n == old then list[i] = new end end
+end
+
+local function RenameInSet(set, old, new)
+    if set and set[old] ~= nil then
+        if set[new] == nil then set[new] = set[old] end
+        set[old] = nil
+    end
+end
+
+-- Upgrade a player in the current game from one spelling to another
+-- (e.g. "Kael" -> "Kael Sunstrider") without losing their entry or rolls.
+local function RenamePlayer(old, new)
+    if old == new then return end
+    RenameInList(game.players, old, new)
+    RenameInList(game.tieList, old, new)
+    RenameInList(game.highs, old, new)
+    RenameInList(game.lows, old, new)
+    RenameInSet(game.joined, old, new)
+    RenameInSet(game.rolls, old, new)
+    RenameInSet(game.tiePool, old, new)
+    RenameInSet(game.tieRolls, old, new)
+    if game.winner == old then game.winner = new end
+    if game.loser == old then game.loser = new end
+end
+
+-- Learn our own full name. Moves anything recorded under the old spelling.
+local function SetSelfName(name)
+    if not name or name == PLAYER_NAME then return end
+    -- Only upgrade (first -> full), never downgrade to a shorter spelling.
+    if PLAYER_NAME and IsFullName(PLAYER_NAME) and not IsFullName(name) then return end
+    local old = PLAYER_NAME
+    PLAYER_NAME = name
+    if PLAYER_GUID then DB.selfNames[PLAYER_GUID] = name end
+    if old then
+        RenamePlayer(old, name)
+        if MergeStats(old, name) then
+            Print(("Merged your stats from \"%s\" into \"%s\"."):format(old, name))
+        end
+    end
+end
+
+-- Map an incoming name (from chat or a roll message) to the key used in this game.
+-- Returns key, or nil + reason when it can't be told apart.
+local function ResolveName(name, guid)
+    name = ShortName(name)
+    if not name then return nil end
+
+    if guid and PLAYER_GUID and guid == PLAYER_GUID then
+        if name ~= PLAYER_NAME and FirstName(name) == FirstName(PLAYER_NAME) then
+            SetSelfName(IsFullName(name) and name or PLAYER_NAME)
+        end
+        return PLAYER_NAME
+    end
+
+    -- A chat message carries the sender's GUID, so a different GUID is never us.
+    local knownOther = guid ~= nil and guid ~= PLAYER_GUID
+    if game.joined[name] and not (knownOther and name == PLAYER_NAME) then return name end
+    if name == PLAYER_NAME and not knownOther then return name end
+
+    local first = FirstName(name)
+    if IsFullName(name) then
+        -- Full name: if a first-name-only entry exists for it, upgrade that entry.
+        if first == PLAYER_NAME then
+            if knownOther then return name end
+            SetSelfName(name)
+            return name
+        end
+        if game.joined[first] then RenamePlayer(first, name) end
+        return name
+    end
+
+    -- First name only: match a unique joined player with that first name.
+    local matches = {}
+    for _, p in ipairs(game.players) do
+        if FirstName(p) == name then table.insert(matches, p) end
+    end
+    if #matches == 1 then return matches[1] end
+    if #matches > 1 then return nil, "ambiguous" end
+    if not knownOther and PLAYER_NAME and FirstName(PLAYER_NAME) == name then return PLAYER_NAME end
+    return name
+end
+
+---------------------------------------------------------------------------
+-- Players
+---------------------------------------------------------------------------
 local function AddPlayer(name)
     if game.phase ~= "entries" or game.joined[name] then return end
     game.joined[name] = true
@@ -159,15 +320,6 @@ local function RemovePlayer(name)
     Refresh()
 end
 
-local function GetStat(name)
-    local s = DB.stats[name]
-    if not s then
-        s = { net = 0, won = 0, lost = 0, wins = 0, losses = 0, games = 0, biggestWin = 0, biggestLoss = 0 }
-        DB.stats[name] = s
-    end
-    return s
-end
-
 local function AddHistory(entry)
     table.insert(DB.history, 1, entry)
     while #DB.history > (S.maxHistory or 100) do table.remove(DB.history) end
@@ -176,7 +328,7 @@ end
 local function FinishDraw()
     for _, n in ipairs(game.players) do GetStat(n).games = GetStat(n).games + 1 end
     DB.totals.games = DB.totals.games + 1
-    AddHistory({ time = time(), bet = game.amount, players = #game.players, draw = true })
+    AddHistory({ time = time(), bet = game.betCopper, unit = game.unit, players = #game.players, draw = true })
     local text = ("Everyone rolled %d - it's a draw! No gold changes hands."):format(game.highRoll)
     Announce(text)
     game.lastResult = text
@@ -186,7 +338,7 @@ local function FinishDraw()
 end
 
 local function FinishGame()
-    local diff = game.highRoll - game.lowRoll
+    local diff = (game.highRoll - game.lowRoll) * game.unit   -- copper
     local w, l = game.highs[1], game.lows[1]
     game.winner, game.loser = w, l
 
@@ -197,15 +349,15 @@ local function FinishGame()
     ls.net, ls.lost, ls.losses = ls.net - diff, ls.lost + diff, ls.losses + 1
     ls.biggestLoss = math.max(ls.biggestLoss, diff)
 
-    DB.totals.games = DB.totals.games + 1
-    DB.totals.gold  = DB.totals.gold + diff
-    AddHistory({ time = time(), bet = game.amount, players = #game.players,
+    DB.totals.games  = DB.totals.games + 1
+    DB.totals.copper = DB.totals.copper + diff
+    AddHistory({ time = time(), bet = game.betCopper, unit = game.unit, players = #game.players,
                  winner = w, loser = l, high = game.highRoll, low = game.lowRoll, diff = diff })
 
-    local text = ("%s rolled lowest (%d) and owes %s (%d) %s!"):format(l, game.lowRoll, w, game.highRoll, Gold(diff))
+    local text = ("%s rolled lowest (%d) and owes %s (%d) %s!"):format(l, game.lowRoll, w, game.highRoll, Money(diff))
     if S.announceResults then Announce(text) else Print(text) end
     if S.whisperLoser and l ~= PLAYER_NAME then
-        SendChatMessage(("%s You owe %s %s. Please trade them!"):format(PREFIX, w, Gold(diff)), "WHISPER", nil, l)
+        SendChatMessage(("%s You owe %s %s. Please trade them!"):format(PREFIX, w, Money(diff)), "WHISPER", nil, l)
     end
 
     game.lastResult = text
@@ -300,26 +452,64 @@ local function MyTurnToRoll()
 end
 
 ---------------------------------------------------------------------------
+-- Bet input
+---------------------------------------------------------------------------
+-- Reads the g/s/c boxes. Returns rollMax (in bet units), unit (copper per point), copper.
+local function ReadBet()
+    local f = UI.main
+    local units = S.betUnits or "gold"
+    local g = tonumber(f.gBox:GetText()) or 0
+    local s = (units ~= "gold") and (tonumber(f.sBox:GetText()) or 0) or 0
+    local c = (units == "copper") and (tonumber(f.cBox:GetText()) or 0) or 0
+    local copper = g * 10000 + s * 100 + c
+    local unit = UNIT_VALUE[units]
+    return math.floor(copper / unit), unit, copper
+end
+
+local function WriteBet(copper)
+    local f = UI.main
+    copper = math.max(0, math.floor(copper or 0))
+    local units = S.betUnits or "gold"
+    local unit = UNIT_VALUE[units]
+    copper = math.floor(copper / unit) * unit       -- drop parts the current mode can't show
+    f.gBox:SetText(math.floor(copper / 10000))
+    f.sBox:SetText(math.floor(copper / 100) % 100)
+    f.cBox:SetText(copper % 100)
+end
+
+local function MaxBetText(unit)
+    return Money(MAX_ROLL * unit)
+end
+
+---------------------------------------------------------------------------
 -- Host actions
 ---------------------------------------------------------------------------
 function PG:OpenEntries()
     if game.phase ~= "idle" then return end
-    local amt = tonumber(UI.main.betBox:GetText())
-    if not amt or amt < 2 then Print("Enter a bet of at least 2 gold.") return end
-    amt = math.min(math.floor(amt), MAX_BET)
-    UI.main.betBox:SetText(amt)
+    local rollMax, unit, copper = ReadBet()
+    if rollMax < 2 then
+        Print(("Enter a bet of at least %s."):format(Money(2 * unit)))
+        return
+    end
+    if rollMax > MAX_ROLL then
+        Print(("That bet is too big for /roll in %s mode (max %s)."):format(UNIT_NAME[unit], MaxBetText(unit)))
+        return
+    end
     if not ChannelAvailable(S.channel) then
         Print(("You're not in a %s right now. Pick another channel."):format(CHANNEL_LABEL[S.channel]:lower()))
         return
     end
     ResetGame()
-    S.lastBet     = amt
-    game.phase    = "entries"
-    game.amount   = amt
-    game.channel  = S.channel
+    S.lastBetCopper = copper
+    game.phase     = "entries"
+    game.amount    = rollMax
+    game.unit      = unit
+    game.betCopper = rollMax * unit
+    game.channel   = S.channel
     local leave = (S.leaveWord ~= "") and (" (%s to leave)"):format(S.leaveWord) or ""
-    Announce(("New game! Bet: %s. Type %s in %s chat to join%s."):format(
-        Gold(amt), S.joinWord, CHANNEL_LABEL[game.channel]:lower(), leave))
+    local unitNote = unit ~= 10000 and (" Rolls count in %s."):format(UNIT_NAME[unit]) or ""
+    Announce(("New game! Bet: %s.%s Type %s in %s chat to join%s."):format(
+        Money(game.betCopper), unitNote, S.joinWord, CHANNEL_LABEL[game.channel]:lower(), leave))
     if S.autoJoinHost then AddPlayer(PLAYER_NAME) end
     Refresh()
 end
@@ -333,8 +523,9 @@ function PG:StartRolling()
         return
     end
     game.phase = "rolling"
-    Announce(("Entries closed! %d players: %s. Everyone /roll %d now!"):format(
-        #game.players, JoinNames(game.players), game.amount))
+    local unitNote = game.unit ~= 10000 and (" (1 point = 1 %s)"):format(UNIT_NAME[game.unit]) or ""
+    Announce(("Entries closed! %d players: %s. Everyone /roll %d now!%s"):format(
+        #game.players, JoinNames(game.players), game.amount, unitNote))
     Refresh()
 end
 
@@ -415,12 +606,19 @@ end
 ---------------------------------------------------------------------------
 -- Events
 ---------------------------------------------------------------------------
-local function OnChat(event, msg, sender)
+local function OnChat(event, ...)
+    local msg, sender = ...
+    local guid = select(12, ...)
+    -- Learn our own full name from anything we say, even outside a game.
+    if guid and guid == PLAYER_GUID then ResolveName(sender, guid) end
     if game.phase ~= "entries" then return end
     local evs = CHANNEL_EVENTS[game.channel]
     if not evs or not evs[event] then return end
-    local name = ShortName(sender)
-    if not name then return end
+    local name, why = ResolveName(sender, guid)
+    if not name then
+        if why == "ambiguous" then Print(("Two players match \"%s\" - ask them to rejoin."):format(ShortName(sender))) end
+        return
+    end
     msg = strtrim(msg or ""):lower()
     if msg == S.joinWord:lower() then
         AddPlayer(name)
@@ -431,11 +629,17 @@ end
 
 local function OnSystem(msg)
     if game.phase ~= "rolling" and game.phase ~= "tiebreak" then return end
-    local name, roll, low, high = msg:match(ROLL_PATTERN)
-    if not name then return end
-    name = ShortName(name)
+    local rawName, roll, low, high = msg:match(ROLL_PATTERN)
+    if not rawName then return end
+    local name, why = ResolveName(rawName)
+    if not name then
+        if why == "ambiguous" then
+            Print(("Roll from \"%s\" matches more than one player - can't tell who rolled. Use Drop Non-Rollers or cancel."):format(rawName))
+        end
+        return
+    end
     roll, low, high = tonumber(roll), tonumber(low), tonumber(high)
-    if not (name and roll and low and high) then return end
+    if not (roll and low and high) then return end
 
     local eligible = (game.phase == "rolling" and game.joined[name] and not game.rolls[name])
         or (game.phase == "tiebreak" and game.tiePool[name] and not game.tieRolls[name])
@@ -511,11 +715,12 @@ local function MakeLabel(parent, text, template)
     return fs
 end
 
-local function MakeEditBox(parent, w, numeric, onChange)
+local function MakeEditBox(parent, w, numeric, onChange, maxLetters)
     local e = CreateFrame("EditBox", nil, parent, "InputBoxTemplate")
     e:SetSize(w, 20)
     e:SetAutoFocus(false)
     if numeric then e:SetNumeric(true) end
+    if maxLetters then e:SetMaxLetters(maxLetters) end
     e:SetScript("OnEscapePressed", e.ClearFocus)
     e:SetScript("OnEnterPressed", e.ClearFocus)
     if onChange then
@@ -629,14 +834,32 @@ local function BuildMain()
     end)
     gear:SetScript("OnLeave", GameTooltip_Hide)
 
-    -- Bet
-    local betLabel = MakeLabel(f, "Bet (gold):")
+    -- Bet: gold / silver / copper boxes (silver & copper shown per the Bet units setting)
+    local betLabel = MakeLabel(f, "Bet:")
     betLabel:SetPoint("TOPLEFT", 18, -46)
-    f.betBox = MakeEditBox(f, 90, true)
-    f.betBox:SetPoint("LEFT", betLabel, "RIGHT", 12, 0)
-    f.betBox:SetText(S.lastBet or S.defaultBet)
-    local betHint = MakeLabel(f, "(roll 1 - bet)", "GameFontDisableSmall")
-    betHint:SetPoint("LEFT", f.betBox, "RIGHT", 6, 0)
+    local onBetChange = function() Refresh() end
+    f.gBox = MakeEditBox(f, 64, true, onBetChange, 7)
+    f.gBox:SetPoint("LEFT", betLabel, "RIGHT", 12, 0)
+    f.gLabel = MakeLabel(f, "|cffffd700g|r", "GameFontHighlight")
+    f.gLabel:SetPoint("LEFT", f.gBox, "RIGHT", 2, 0)
+    f.sBox = MakeEditBox(f, 30, true, onBetChange, 2)
+    f.sBox:SetPoint("LEFT", f.gLabel, "RIGHT", 10, 0)
+    f.sLabel = MakeLabel(f, "|cffc7c7cfs|r", "GameFontHighlight")
+    f.sLabel:SetPoint("LEFT", f.sBox, "RIGHT", 2, 0)
+    f.cBox = MakeEditBox(f, 30, true, onBetChange, 2)
+    f.cBox:SetPoint("LEFT", f.sLabel, "RIGHT", 10, 0)
+    f.cLabel = MakeLabel(f, "|cffeda55fc|r", "GameFontHighlight")
+    f.cLabel:SetPoint("LEFT", f.cBox, "RIGHT", 2, 0)
+    for _, b in ipairs({ f.gBox, f.sBox, f.cBox }) do
+        b:SetScript("OnTabPressed", function(self)
+            local order = { f.gBox }
+            if f.sBox:IsShown() then table.insert(order, f.sBox) end
+            if f.cBox:IsShown() then table.insert(order, f.cBox) end
+            for i, x in ipairs(order) do
+                if x == self then order[i % #order + 1]:SetFocus() return end
+            end
+        end)
+    end
 
     -- Channel
     local chLabel = MakeLabel(f, "Channel:")
@@ -652,6 +875,7 @@ local function BuildMain()
 
     f.joinInfo = MakeLabel(f, "", "GameFontHighlightSmall")
     f.joinInfo:SetPoint("TOPLEFT", 18, -102)
+    f.joinInfo:SetWidth(264); f.joinInfo:SetJustifyH("LEFT")
 
     f.status = MakeLabel(f, "", "GameFontHighlight")
     f.status:SetPoint("TOPLEFT", 18, -120)
@@ -698,28 +922,42 @@ local function BuildMain()
     -- Lifetime stats button
     f.statsBtn = MakeButton(f, "Lifetime Stats", 264, 24, function() PG:ToggleStats() end)
     f.statsBtn:SetPoint("BOTTOM", 0, 14)
-end
 
-local PHASE_TEXT = {
-    idle = "Set a bet and click Open Entries.",
-}
+    WriteBet(S.lastBetCopper or (S.defaultBet * 10000))
+end
 
 function Refresh()
     local f = UI.main
     if not f then return end
     local idle = game.phase == "idle"
+    local units = S.betUnits or "gold"
 
     f.chanBtn:SetText(CHANNEL_LABEL[S.channel])
     f.chanBtn:SetEnabled(idle)
-    f.betBox:SetEnabled(idle)
-    f.joinInfo:SetText(("Join: |cffffffff%s|r   Leave: |cffffffff%s|r"):format(
-        S.joinWord, S.leaveWord ~= "" and S.leaveWord or "off"))
+    local showS, showC = units ~= "gold", units == "copper"
+    f.sBox:SetShown(showS); f.sLabel:SetShown(showS)
+    f.cBox:SetShown(showC); f.cLabel:SetShown(showC)
+    for _, b in ipairs({ f.gBox, f.sBox, f.cBox }) do b:SetEnabled(idle) end
+
+    local rollText
+    if idle then
+        local rollMax, unit = ReadBet()
+        if rollMax > MAX_ROLL then
+            rollText = ("|cffff4040too big (max %s)|r"):format(MaxBetText(unit))
+        else
+            rollText = ("1-%s"):format(Commas(rollMax))
+        end
+    else
+        rollText = ("1-%s"):format(Commas(game.amount))
+    end
+    f.joinInfo:SetText(("Join: |cffffffff%s|r   Leave: |cffffffff%s|r   Roll: |cffffffff%s|r"):format(
+        S.joinWord, S.leaveWord ~= "" and S.leaveWord or "off", rollText))
 
     -- Status line
     local status
     if game.phase == "entries" then
         status = ("|cff40ff40Entries open|r - %s bet, %d joined.%s"):format(
-            Gold(game.amount), #game.players, game.countingDown and " (last call!)" or "")
+            Money(game.betCopper, true), #game.players, game.countingDown and " (last call!)" or "")
     elseif game.phase == "rolling" then
         local waiting = #Waiting()
         status = ("|cffffd100Rolling|r - /roll %d. Waiting on %d of %d."):format(game.amount, waiting, #game.players)
@@ -727,7 +965,7 @@ function Refresh()
         status = ("|cffff8040%s tie-breaker|r - waiting on %s."):format(
             game.tieKind == "high" and "High" or "Low", JoinNames(Waiting(), 4))
     else
-        status = PHASE_TEXT.idle
+        status = "Set a bet and click Open Entries."
     end
     f.status:SetText(status)
 
@@ -782,7 +1020,7 @@ local function ApplyScale()
 end
 
 local function BuildSettings()
-    local f = MakeWindow("PhantomGambleSettings", 260, 470, "Settings", false)
+    local f = MakeWindow("PhantomGambleSettings", 260, 506, "Settings", false)
     UI.settings = f
     f:SetPoint("TOPLEFT", UI.main, "TOPRIGHT", 4, 0)
 
@@ -801,19 +1039,43 @@ local function BuildSettings()
     f.leaveBox = MakeEditBox(f, 80, false, function(t) S.leaveWord = strtrim(t); Refresh() end)
     f.leaveBox:SetPoint("LEFT", l2, "RIGHT", 32, 0)
 
-    local l3 = MakeLabel(f, "Default bet:")
+    local l3 = MakeLabel(f, "Default bet (g):")
     l3:SetPoint("TOPLEFT", 16, Row())
-    f.betBox = MakeEditBox(f, 80, true, function(t)
-        local n = tonumber(t); if n and n >= 2 then S.defaultBet = math.min(n, MAX_BET) end
+    f.betBox = MakeEditBox(f, 70, true, function(t)
+        local n = tonumber(t); if n and n >= 1 then S.defaultBet = math.min(n, MAX_ROLL) end
     end)
-    f.betBox:SetPoint("LEFT", l3, "RIGHT", 30, 0)
+    f.betBox:SetPoint("LEFT", l3, "RIGHT", 10, 0)
 
     local l4 = MakeLabel(f, "Last call (sec):")
-    l4:SetPoint("TOPLEFT", 16, Row(34))
+    l4:SetPoint("TOPLEFT", 16, Row())
     f.cdBox = MakeEditBox(f, 50, true, function(t)
         local n = tonumber(t); if n then S.countdown = math.max(3, math.min(n, 120)) end
     end)
     f.cdBox:SetPoint("LEFT", l4, "RIGHT", 10, 0)
+
+    -- Bet units: gold only / gold+silver / gold+silver+copper
+    local l6 = MakeLabel(f, "Bet units:")
+    l6:SetPoint("TOPLEFT", 16, Row(36))
+    f.unitBtn = MakeButton(f, "", 156, 22, function(self)
+        if game.phase ~= "idle" then Print("Finish or cancel the current game first.") return end
+        local copper = select(3, ReadBet())
+        local idx = 1
+        for i, u in ipairs(UNIT_ORDER) do if u == S.betUnits then idx = i end end
+        S.betUnits = UNIT_ORDER[idx % #UNIT_ORDER + 1]
+        self:SetText(UNIT_LABEL[S.betUnits])
+        WriteBet(copper)
+        Refresh()
+    end)
+    f.unitBtn:SetPoint("LEFT", l6, "RIGHT", 10, 0)
+    f.unitBtn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine("Bet units")
+        GameTooltip:AddLine("Adds silver and copper boxes to the bet.", 1, 1, 1, true)
+        GameTooltip:AddLine("Rolls then count in the smallest unit, e.g. a 5g 50s bet is /roll 550 and each point is 1 silver.", 1, 1, 1, true)
+        GameTooltip:AddLine("Max bet: 1,000,000g (gold), 10,000g (silver), 100g (copper) - the /roll limit.", 0.7, 0.7, 0.7, true)
+        GameTooltip:Show()
+    end)
+    f.unitBtn:SetScript("OnLeave", GameTooltip_Hide)
 
     local checks = {
         { "Auto-join me when opening", "autoJoinHost" },
@@ -862,6 +1124,7 @@ local function BuildSettings()
         f.leaveBox:SetText(S.leaveWord)
         f.betBox:SetText(S.defaultBet)
         f.cdBox:SetText(S.countdown)
+        f.unitBtn:SetText(UNIT_LABEL[S.betUnits])
         f.scaleText:SetText(("%.2f"):format(S.scale or 1))
         for _, cb in ipairs(f.checks) do cb.Refresh() end
     end)
@@ -879,13 +1142,14 @@ local SORTS = { "net", "won", "lost", "games", "name" }
 local SORT_LABEL = { net = "Net", won = "Won", lost = "Lost", games = "Games", name = "Name" }
 
 local PLAYER_COLS = {
-    { x = 4,   w = 112, justify = "LEFT" },
-    { x = 118, w = 82,  justify = "RIGHT" },
-    { x = 202, w = 70,  justify = "RIGHT" },
-    { x = 274, w = 70,  justify = "RIGHT" },
-    { x = 346, w = 50,  justify = "RIGHT" },
+    { x = 4,   w = 140, justify = "LEFT" },
+    { x = 146, w = 118, justify = "RIGHT" },
+    { x = 266, w = 108, justify = "RIGHT" },
+    { x = 376, w = 108, justify = "RIGHT" },
+    { x = 486, w = 50,  justify = "RIGHT" },
 }
-local RECENT_COLS = { { x = 4, w = 392, justify = "LEFT" } }
+local RECENT_COLS = { { x = 4, w = 532, justify = "LEFT" } }
+local HEADERS = { "Player", "Net", "Won", "Lost", "W-L" }
 
 local function SortedPlayers()
     local list = {}
@@ -901,28 +1165,27 @@ local function SortedPlayers()
 end
 
 local function BuildStats()
-    local f = MakeWindow("PhantomGambleStats", 440, 420, "Lifetime Stats", true)
+    local f = MakeWindow("PhantomGambleStats", 580, 420, "Lifetime Stats", true)
     UI.stats = f
     f:SetPoint("CENTER", 0, 0)
     f.view = "players"
 
     f.summary = MakeLabel(f, "", "GameFontHighlightSmall")
     f.summary:SetPoint("TOPLEFT", 18, -40)
-    f.summary:SetWidth(404); f.summary:SetJustifyH("LEFT")
+    f.summary:SetWidth(544); f.summary:SetJustifyH("LEFT")
     f.mine = MakeLabel(f, "", "GameFontHighlightSmall")
     f.mine:SetPoint("TOPLEFT", 18, -56)
-    f.mine:SetWidth(404); f.mine:SetJustifyH("LEFT")
+    f.mine:SetWidth(544); f.mine:SetJustifyH("LEFT")
 
     f.headers = {}
-    local headerText = { "Player", "Net", "Won", "Lost", "W-L" }
     for i, spec in ipairs(PLAYER_COLS) do
-        local h = MakeLabel(f, headerText[i], "GameFontNormalSmall")
+        local h = MakeLabel(f, HEADERS[i], "GameFontNormalSmall")
         h:SetWidth(spec.w); h:SetJustifyH(spec.justify)
         h:SetPoint("TOPLEFT", 18 + 6 + spec.x, -78)
         f.headers[i] = h
     end
 
-    f.list = MakeList(f, 404, 270, PLAYER_COLS)
+    f.list = MakeList(f, 544, 270, PLAYER_COLS)
     f.list:SetPoint("TOPLEFT", 18, -92)
 
     f.sortBtn = MakeButton(f, "", 110, 22, function()
@@ -951,12 +1214,12 @@ function UpdateStatsWindow()
 
     local count = 0
     for _ in pairs(DB.stats) do count = count + 1 end
-    f.summary:SetText(("Players tracked: |cffffffff%d|r    Games: |cffffffff%d|r    Gold moved: |cffffd100%s|r"):format(
-        count, DB.totals.games, Gold(DB.totals.gold)))
+    f.summary:SetText(("Players tracked: |cffffffff%d|r    Games: |cffffffff%d|r    Gold moved: %s"):format(
+        count, DB.totals.games, Money(DB.totals.copper, true)))
     local me = DB.stats[PLAYER_NAME]
     if me then
         f.mine:SetText(("You: %s net  |  %d-%d  |  biggest win %s, biggest loss %s"):format(
-            GoldColored(me.net), me.wins, me.losses, Gold(me.biggestWin), Gold(me.biggestLoss)))
+            MoneyColored(me.net), me.wins, me.losses, Money(me.biggestWin, true), Money(me.biggestLoss, true)))
     else
         f.mine:SetText("You haven't played a game yet.")
     end
@@ -966,15 +1229,16 @@ function UpdateStatsWindow()
     if f.view == "players" then
         f.viewBtn:SetText("Show Recent Games")
         f.sortBtn:Enable()
-        for i, h in ipairs(f.headers) do h:SetText(({ "Player", "Net", "Won", "Lost", "W-L" })[i]) end
+        for i, h in ipairs(f.headers) do h:SetText(HEADERS[i]) end
+        f.headers[1]:SetWidth(PLAYER_COLS[1].w)
         f.list:SetColumns(PLAYER_COLS)
         for _, e in ipairs(SortedPlayers()) do
             local s = e.s
             local name = e.name == PLAYER_NAME and (COLOR .. e.name .. "|r") or e.name
             table.insert(data, {
-                name, GoldColored(s.net),
-                "|cff40ff40" .. Gold(s.won) .. "|r",
-                "|cffff4040" .. Gold(s.lost) .. "|r",
+                name, MoneyColored(s.net),
+                Money(s.won, true),
+                Money(s.lost, true),
                 s.wins .. "-" .. s.losses,
             })
         end
@@ -982,21 +1246,20 @@ function UpdateStatsWindow()
         f.viewBtn:SetText("Show Players")
         f.sortBtn:Disable()
         for i, h in ipairs(f.headers) do h:SetText(i == 1 and "Recent games (newest first)" or "") end
-        f.headers[1]:SetWidth(392)
+        f.headers[1]:SetWidth(RECENT_COLS[1].w)
         f.list:SetColumns(RECENT_COLS)
         for _, h in ipairs(DB.history) do
             local when = date("%m/%d %H:%M", h.time)
             local line
             if h.draw then
-                line = ("|cff888888%s|r  Draw - %s bet, %d players"):format(when, Gold(h.bet), h.players)
+                line = ("|cff888888%s|r  Draw - %s bet, %d players"):format(when, Money(h.bet), h.players)
             else
-                line = ("|cff888888%s|r  |cffff4040%s|r (%d) paid |cff40ff40%s|r (%d) |cffffd100%s|r  - %s bet, %d players"):format(
-                    when, h.loser, h.low, h.winner, h.high, Gold(h.diff), Gold(h.bet), h.players)
+                line = ("|cff888888%s|r  |cffff4040%s|r (%d) paid |cff40ff40%s|r (%d) %s  - %s bet, %d players"):format(
+                    when, h.loser, h.low, h.winner, h.high, Money(h.diff, true), Money(h.bet), h.players)
             end
             table.insert(data, { line })
         end
     end
-    if f.view == "players" then f.headers[1]:SetWidth(PLAYER_COLS[1].w) end
     f.list:SetData(data)
 end
 
@@ -1017,7 +1280,7 @@ function PG:AnnounceTop()
     for i = 1, math.min(5, #list) do
         local s = list[i].s
         local sign = s.net > 0 and "+" or ""
-        SendChatMessage(("%d. %s %s%s (%d-%d)"):format(i, list[i].name, sign, Gold(s.net), s.wins, s.losses), ch)
+        SendChatMessage(("%d. %s %s%s (%d-%d)"):format(i, list[i].name, sign, Money(s.net), s.wins, s.losses), ch)
     end
 end
 
@@ -1087,40 +1350,112 @@ StaticPopupDialogs["PHANTOMGAMBLE_RESET_STATS"] = {
     button1 = YES, button2 = NO,
     OnAccept = function()
         wipe(DB.stats); wipe(DB.history)
-        DB.totals.games, DB.totals.gold = 0, 0
+        DB.totals.games, DB.totals.copper = 0, 0
         Print("Lifetime stats reset.")
         UpdateStatsWindow()
     end,
     timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
 }
 
+local function MigrateDB()
+    local v = DB.version or 1
+    if v < 2 then
+        -- v1 stored everything in whole gold; v2 stores copper.
+        for _, s in pairs(DB.stats) do
+            for _, k in ipairs({ "net", "won", "lost", "biggestWin", "biggestLoss" }) do
+                s[k] = (s[k] or 0) * 10000
+            end
+        end
+        for _, h in ipairs(DB.history) do
+            h.bet = (h.bet or 0) * 10000
+            if h.diff then h.diff = h.diff * 10000 end
+            h.unit = 10000
+        end
+        DB.totals.copper = (DB.totals.gold or 0) * 10000
+        DB.totals.gold = nil
+        if S.lastBet then S.lastBetCopper = S.lastBet * 10000; S.lastBet = nil end
+    end
+    DB.version = DB_VERSION
+end
+
 local function InitDB()
     PhantomGambleDB = PhantomGambleDB or {}
     DB = PhantomGambleDB
-    DB.settings = DB.settings or {}
-    DB.stats    = DB.stats or {}
-    DB.history  = DB.history or {}
-    DB.totals   = DB.totals or { games = 0, gold = 0 }
+    DB.settings  = DB.settings or {}
+    DB.stats     = DB.stats or {}
+    DB.history   = DB.history or {}
+    DB.totals    = DB.totals or { games = 0, copper = 0 }
+    DB.selfNames = DB.selfNames or {}
     for k, v in pairs(DEFAULTS) do
         if DB.settings[k] == nil then DB.settings[k] = v end
     end
     S = DB.settings
+    if not DB.version and DB.totals.copper == nil and DB.totals.gold == nil then DB.totals.gold = 0 end
+    MigrateDB()
+    DB.totals.games  = DB.totals.games or 0
+    DB.totals.copper = DB.totals.copper or 0
     if not CHANNEL_LABEL[S.channel] then S.channel = "PARTY" end
+    if not UNIT_VALUE[S.betUnits] then S.betUnits = "gold" end
+end
+
+-- Work out our own name. Prefers the full two-part name when the game gives it.
+local function InitSelf()
+    PLAYER_GUID = UnitGUID and UnitGUID("player")
+    local candidates = { UnitName("player") }
+    if GetPlayerInfoByGUID and PLAYER_GUID then
+        local _, _, _, _, _, n = GetPlayerInfoByGUID(PLAYER_GUID)
+        table.insert(candidates, n)
+    end
+    if PLAYER_GUID and DB.selfNames[PLAYER_GUID] then table.insert(candidates, DB.selfNames[PLAYER_GUID]) end
+    local best
+    for _, n in ipairs(candidates) do
+        n = ShortName(n)
+        if n and (not best or (IsFullName(n) and not IsFullName(best))) then best = n end
+    end
+    PLAYER_NAME = best or UnitName("player")
+    if PLAYER_GUID then DB.selfNames[PLAYER_GUID] = PLAYER_NAME end
+    -- If older games recorded us under just the first name, fold those in.
+    local first = FirstName(PLAYER_NAME)
+    if IsFullName(PLAYER_NAME) and DB.stats[first] then
+        if MergeStats(first, PLAYER_NAME) then
+            Print(("Merged your stats from \"%s\" into \"%s\"."):format(first, PLAYER_NAME))
+        end
+    end
+end
+
+local function MergeCommand(rest)
+    local a, b = rest:match("^(.-)%s*>%s*(.+)$")
+    a, b = a and strtrim(a), b and strtrim(b)
+    if not a or a == "" or not b or b == "" then
+        Print("Usage: /pg merge Old Name > New Name   (moves Old Name's stats into New Name)")
+        return
+    end
+    local ka = FindStatKey(a)
+    if not ka then Print(("No stats found for \"%s\"."):format(a)) return end
+    local kb = FindStatKey(b) or b
+    if MergeStats(ka, kb) then
+        Print(("Merged \"%s\" into \"%s\"."):format(ka, kb))
+        UpdateStatsWindow()
+    end
 end
 
 SLASH_PHANTOMGAMBLE1 = "/pg"
 SLASH_PHANTOMGAMBLE2 = "/phantomgamble"
-SlashCmdList.PHANTOMGAMBLE = function(msg)
-    msg = strtrim(msg or ""):lower()
-    if msg == "stats" then PG:ToggleStats()
-    elseif msg == "config" or msg == "settings" or msg == "options" then PG:ToggleSettings()
-    elseif msg == "reset" then
+SlashCmdList.PHANTOMGAMBLE = function(input)
+    input = strtrim(input or "")
+    local cmd, rest = input:match("^(%S*)%s*(.-)$")
+    cmd = (cmd or ""):lower()
+    if cmd == "stats" then PG:ToggleStats()
+    elseif cmd == "config" or cmd == "settings" or cmd == "options" then PG:ToggleSettings()
+    elseif cmd == "merge" then MergeCommand(rest or "")
+    elseif cmd == "reset" then
         S.pos = nil; UI.main:ClearAllPoints(); UI.main:SetPoint("CENTER", -150, 50); UI.main:Show()
         Print("Window position reset.")
-    elseif msg == "minimap" then
+    elseif cmd == "minimap" then
         S.showMinimap = not S.showMinimap; UI.minimap:SetShown(S.showMinimap)
-    elseif msg == "help" then
+    elseif cmd == "help" then
         Print("/pg - toggle window | /pg stats | /pg config | /pg minimap | /pg reset")
+        Print("/pg merge Old Name > New Name - combine two stats entries for the same person")
     else
         PG:Toggle()
     end
@@ -1132,7 +1467,7 @@ PG:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
         if ... == ADDON_NAME then InitDB(); self:UnregisterEvent("ADDON_LOADED") end
     elseif event == "PLAYER_LOGIN" then
-        PLAYER_NAME = UnitName("player")
+        InitSelf()
         BuildMain(); BuildSettings(); BuildStats(); BuildMinimap()
         ApplyScale()
         Refresh()
