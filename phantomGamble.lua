@@ -1,5 +1,5 @@
 --[[
-    phantomGamble
+    DecentGamble
     Group gold gambling for World of Warcraft: Forever.
 
     How a game works:
@@ -16,13 +16,13 @@
 ]]
 
 local ADDON_NAME = ...
-local PG = CreateFrame("Frame", "PhantomGambleCore")
+local DG = CreateFrame("Frame", "DecentGambleCore")
 
 local DB, S            -- saved variables root and settings
 local PLAYER_NAME, PLAYER_GUID
 local UI = {}
 
-local PREFIX   = "[phantomGamble]"
+local PREFIX   = "[DecentGamble]"
 local COLOR    = "|cffa070ff"
 local MAX_ROLL = 1000000
 local ROW_H    = 16
@@ -30,9 +30,7 @@ local DB_VERSION = 2
 local BACKDROP_TEMPLATE = BackdropTemplateMixin and "BackdropTemplate" or nil
 
 -- Bet units: what one point on the roll is worth, in copper.
-local UNIT_ORDER = { "gold", "silver", "copper" }
 local UNIT_VALUE = { gold = 10000, silver = 100, copper = 1 }
-local UNIT_LABEL = { gold = "Gold only", silver = "Gold + Silver", copper = "Gold + Silver + Copper" }
 local UNIT_NAME  = { [10000] = "gold", [100] = "silver", [1] = "copper" }
 
 local DEFAULTS = {
@@ -41,7 +39,6 @@ local DEFAULTS = {
     leaveWord      = "-1",
     defaultBet     = 100,      -- gold
     lastBetCopper  = nil,
-    betUnits       = "gold",
     countdown      = 10,
     autoJoinHost   = true,
     announceResults= true,
@@ -68,7 +65,7 @@ local CHANNEL_EVENTS = {
 -- Helpers
 ---------------------------------------------------------------------------
 local function Print(msg)
-    DEFAULT_CHAT_FRAME:AddMessage(COLOR .. "phantomGamble|r: " .. tostring(msg))
+    DEFAULT_CHAT_FRAME:AddMessage(COLOR .. "DecentGamble|r: " .. tostring(msg))
 end
 
 local function Commas(n)
@@ -454,27 +451,27 @@ end
 ---------------------------------------------------------------------------
 -- Bet input
 ---------------------------------------------------------------------------
--- Reads the g/s/c boxes. Returns rollMax (in bet units), unit (copper per point), copper.
+-- Reads the g/s/c boxes (silver and copper may be blank).
+-- Rolls count in the smallest unit actually used: copper if any copper was entered,
+-- otherwise silver if any silver, otherwise gold.
+-- Returns rollMax (in that unit), unit (copper per point), total copper.
 local function ReadBet()
     local f = UI.main
-    local units = S.betUnits or "gold"
     local g = tonumber(f.gBox:GetText()) or 0
-    local s = (units ~= "gold") and (tonumber(f.sBox:GetText()) or 0) or 0
-    local c = (units == "copper") and (tonumber(f.cBox:GetText()) or 0) or 0
+    local s = tonumber(f.sBox:GetText()) or 0
+    local c = tonumber(f.cBox:GetText()) or 0
     local copper = g * 10000 + s * 100 + c
-    local unit = UNIT_VALUE[units]
+    local unit = (c > 0 and 1) or (s > 0 and 100) or 10000
     return math.floor(copper / unit), unit, copper
 end
 
 local function WriteBet(copper)
     local f = UI.main
     copper = math.max(0, math.floor(copper or 0))
-    local units = S.betUnits or "gold"
-    local unit = UNIT_VALUE[units]
-    copper = math.floor(copper / unit) * unit       -- drop parts the current mode can't show
-    f.gBox:SetText(math.floor(copper / 10000))
-    f.sBox:SetText(math.floor(copper / 100) % 100)
-    f.cBox:SetText(copper % 100)
+    local g, s, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+    f.gBox:SetText(g > 0 and g or "")
+    f.sBox:SetText(s > 0 and s or "")
+    f.cBox:SetText(c > 0 and c or "")
 end
 
 local function MaxBetText(unit)
@@ -484,15 +481,19 @@ end
 ---------------------------------------------------------------------------
 -- Host actions
 ---------------------------------------------------------------------------
-function PG:OpenEntries()
+function DG:OpenEntries()
     if game.phase ~= "idle" then return end
     local rollMax, unit, copper = ReadBet()
+    if copper <= 0 then
+        Print("Enter a bet amount first.")
+        return
+    end
     if rollMax < 2 then
         Print(("Enter a bet of at least %s."):format(Money(2 * unit)))
         return
     end
     if rollMax > MAX_ROLL then
-        Print(("That bet is too big for /roll in %s mode (max %s)."):format(UNIT_NAME[unit], MaxBetText(unit)))
+        Print(("That bet is too big for /roll. Bets using %s max out at %s."):format(UNIT_NAME[unit], MaxBetText(unit)))
         return
     end
     if not ChannelAvailable(S.channel) then
@@ -514,7 +515,7 @@ function PG:OpenEntries()
     Refresh()
 end
 
-function PG:StartRolling()
+function DG:StartRolling()
     if game.phase ~= "entries" then return end
     CancelTimers()
     if #game.players < 2 then
@@ -529,7 +530,7 @@ function PG:StartRolling()
     Refresh()
 end
 
-function PG:LastCall()
+function DG:LastCall()
     if game.phase ~= "entries" or game.countingDown then return end
     local secs = math.max(3, math.floor(tonumber(S.countdown) or 10))
     Announce(("Last call! Entries close in %d seconds. Type %s to join!"):format(secs, S.joinWord))
@@ -541,23 +542,23 @@ function PG:LastCall()
         end))
     end
     table.insert(game.timers, C_Timer.NewTimer(secs, function()
-        if game.phase == "entries" then PG:StartRolling() end
+        if game.phase == "entries" then DG:StartRolling() end
     end))
     Refresh()
 end
 
-function PG:Roll()
+function DG:Roll()
     if MyTurnToRoll() then RandomRoll(1, game.amount) end
 end
 
-function PG:Remind()
+function DG:Remind()
     local list = Waiting()
     if #list > 0 then
         Announce(("Still waiting on: %s - /roll %d!"):format(JoinNames(list, 10), game.amount))
     end
 end
 
-function PG:DropNonRollers()
+function DG:DropNonRollers()
     local list = Waiting()
     if #list == 0 then return end
     if game.phase == "rolling" then
@@ -597,7 +598,7 @@ function PG:DropNonRollers()
     end
 end
 
-function PG:Cancel()
+function DG:Cancel()
     if game.phase == "idle" then return end
     Announce("Game cancelled by the host. No gold changes hands.")
     ResetGame(); Refresh()
@@ -809,7 +810,7 @@ end
 -- Main window
 ---------------------------------------------------------------------------
 local function BuildMain()
-    local f = MakeWindow("PhantomGambleFrame", 300, 470, COLOR .. "phantom|rGamble", true)
+    local f = MakeWindow("DecentGambleFrame", 300, 470, COLOR .. "Decent|rGamble", true)
     UI.main = f
     f:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
@@ -828,13 +829,13 @@ local function BuildMain()
     gear:SetPoint("RIGHT", f.close, "LEFT", -2, 0)
     gear:SetNormalTexture("Interface\\Icons\\INV_Misc_Gear_01")
     gear:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
-    gear:SetScript("OnClick", function() PG:ToggleSettings() end)
+    gear:SetScript("OnClick", function() DG:ToggleSettings() end)
     gear:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT"); GameTooltip:SetText("Settings"); GameTooltip:Show()
     end)
     gear:SetScript("OnLeave", GameTooltip_Hide)
 
-    -- Bet: gold / silver / copper boxes (silver & copper shown per the Bet units setting)
+    -- Bet: gold / silver / copper boxes (silver & copper optional, blank = 0)
     local betLabel = MakeLabel(f, "Bet:")
     betLabel:SetPoint("TOPLEFT", 18, -46)
     local onBetChange = function() Refresh() end
@@ -852,13 +853,20 @@ local function BuildMain()
     f.cLabel:SetPoint("LEFT", f.cBox, "RIGHT", 2, 0)
     for _, b in ipairs({ f.gBox, f.sBox, f.cBox }) do
         b:SetScript("OnTabPressed", function(self)
-            local order = { f.gBox }
-            if f.sBox:IsShown() then table.insert(order, f.sBox) end
-            if f.cBox:IsShown() then table.insert(order, f.cBox) end
+            local order = { f.gBox, f.sBox, f.cBox }
             for i, x in ipairs(order) do
                 if x == self then order[i % #order + 1]:SetFocus() return end
             end
         end)
+        b:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine("Bet amount")
+            GameTooltip:AddLine("Silver and copper are optional - leave them blank for a gold-only bet.", 1, 1, 1, true)
+            GameTooltip:AddLine("If you use them, rolls count in the smallest coin used: 5g 50s is /roll 550, 1 point = 1 silver.", 1, 1, 1, true)
+            GameTooltip:AddLine("/roll caps at 1,000,000, so bets using copper max out at 100g and bets using silver at 10,000g.", 0.7, 0.7, 0.7, true)
+            GameTooltip:Show()
+        end)
+        b:SetScript("OnLeave", GameTooltip_Hide)
     end
 
     -- Channel
@@ -885,22 +893,22 @@ local function BuildMain()
 
     -- Controls
     local bw = 128
-    f.openBtn  = MakeButton(f, "Open Entries", bw, 22, function() PG:OpenEntries() end)
+    f.openBtn  = MakeButton(f, "Open Entries", bw, 22, function() DG:OpenEntries() end)
     f.openBtn:SetPoint("TOPLEFT", 18, -158)
-    f.lastBtn  = MakeButton(f, "Last Call", bw, 22, function() PG:LastCall() end)
+    f.lastBtn  = MakeButton(f, "Last Call", bw, 22, function() DG:LastCall() end)
     f.lastBtn:SetPoint("LEFT", f.openBtn, "RIGHT", 8, 0)
 
-    f.startBtn = MakeButton(f, "Start Rolling", bw, 22, function() PG:StartRolling() end)
+    f.startBtn = MakeButton(f, "Start Rolling", bw, 22, function() DG:StartRolling() end)
     f.startBtn:SetPoint("TOPLEFT", f.openBtn, "BOTTOMLEFT", 0, -6)
-    f.rollBtn  = MakeButton(f, "Roll", bw, 22, function() PG:Roll() end)
+    f.rollBtn  = MakeButton(f, "Roll", bw, 22, function() DG:Roll() end)
     f.rollBtn:SetPoint("LEFT", f.startBtn, "RIGHT", 8, 0)
 
-    f.remindBtn = MakeButton(f, "Remind", bw, 22, function() PG:Remind() end)
+    f.remindBtn = MakeButton(f, "Remind", bw, 22, function() DG:Remind() end)
     f.remindBtn:SetPoint("TOPLEFT", f.startBtn, "BOTTOMLEFT", 0, -6)
-    f.dropBtn   = MakeButton(f, "Drop Non-Rollers", bw, 22, function() PG:DropNonRollers() end)
+    f.dropBtn   = MakeButton(f, "Drop Non-Rollers", bw, 22, function() DG:DropNonRollers() end)
     f.dropBtn:SetPoint("LEFT", f.remindBtn, "RIGHT", 8, 0)
 
-    f.cancelBtn = MakeButton(f, "Cancel Game", bw * 2 + 8, 22, function() PG:Cancel() end)
+    f.cancelBtn = MakeButton(f, "Cancel Game", bw * 2 + 8, 22, function() DG:Cancel() end)
     f.cancelBtn:SetPoint("TOPLEFT", f.remindBtn, "BOTTOMLEFT", 0, -6)
 
     -- Player list
@@ -920,7 +928,7 @@ local function BuildMain()
     f.result:SetJustifyH("LEFT")
 
     -- Lifetime stats button
-    f.statsBtn = MakeButton(f, "Lifetime Stats", 264, 24, function() PG:ToggleStats() end)
+    f.statsBtn = MakeButton(f, "Lifetime Stats", 264, 24, function() DG:ToggleStats() end)
     f.statsBtn:SetPoint("BOTTOM", 0, 14)
 
     WriteBet(S.lastBetCopper or (S.defaultBet * 10000))
@@ -930,25 +938,21 @@ function Refresh()
     local f = UI.main
     if not f then return end
     local idle = game.phase == "idle"
-    local units = S.betUnits or "gold"
 
     f.chanBtn:SetText(CHANNEL_LABEL[S.channel])
     f.chanBtn:SetEnabled(idle)
-    local showS, showC = units ~= "gold", units == "copper"
-    f.sBox:SetShown(showS); f.sLabel:SetShown(showS)
-    f.cBox:SetShown(showC); f.cLabel:SetShown(showC)
     for _, b in ipairs({ f.gBox, f.sBox, f.cBox }) do b:SetEnabled(idle) end
 
     local rollText
-    if idle then
-        local rollMax, unit = ReadBet()
-        if rollMax > MAX_ROLL then
-            rollText = ("|cffff4040too big (max %s)|r"):format(MaxBetText(unit))
-        else
-            rollText = ("1-%s"):format(Commas(rollMax))
-        end
+    local rollMax, unit
+    if idle then rollMax, unit = ReadBet() else rollMax, unit = game.amount, game.unit end
+    if rollMax > MAX_ROLL then
+        rollText = ("|cffff4040too big (max %s)|r"):format(MaxBetText(unit))
+    elseif rollMax < 1 then
+        rollText = "-"
     else
-        rollText = ("1-%s"):format(Commas(game.amount))
+        rollText = ("1-%s"):format(Commas(rollMax))
+        if unit ~= 10000 then rollText = rollText .. " (" .. UNIT_NAME[unit] .. ")" end
     end
     f.joinInfo:SetText(("Join: |cffffffff%s|r   Leave: |cffffffff%s|r   Roll: |cffffffff%s|r"):format(
         S.joinWord, S.leaveWord ~= "" and S.leaveWord or "off", rollText))
@@ -1020,7 +1024,7 @@ local function ApplyScale()
 end
 
 local function BuildSettings()
-    local f = MakeWindow("PhantomGambleSettings", 260, 506, "Settings", false)
+    local f = MakeWindow("DecentGambleSettings", 260, 470, "Settings", false)
     UI.settings = f
     f:SetPoint("TOPLEFT", UI.main, "TOPRIGHT", 4, 0)
 
@@ -1053,29 +1057,6 @@ local function BuildSettings()
     end)
     f.cdBox:SetPoint("LEFT", l4, "RIGHT", 10, 0)
 
-    -- Bet units: gold only / gold+silver / gold+silver+copper
-    local l6 = MakeLabel(f, "Bet units:")
-    l6:SetPoint("TOPLEFT", 16, Row(36))
-    f.unitBtn = MakeButton(f, "", 156, 22, function(self)
-        if game.phase ~= "idle" then Print("Finish or cancel the current game first.") return end
-        local copper = select(3, ReadBet())
-        local idx = 1
-        for i, u in ipairs(UNIT_ORDER) do if u == S.betUnits then idx = i end end
-        S.betUnits = UNIT_ORDER[idx % #UNIT_ORDER + 1]
-        self:SetText(UNIT_LABEL[S.betUnits])
-        WriteBet(copper)
-        Refresh()
-    end)
-    f.unitBtn:SetPoint("LEFT", l6, "RIGHT", 10, 0)
-    f.unitBtn:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:AddLine("Bet units")
-        GameTooltip:AddLine("Adds silver and copper boxes to the bet.", 1, 1, 1, true)
-        GameTooltip:AddLine("Rolls then count in the smallest unit, e.g. a 5g 50s bet is /roll 550 and each point is 1 silver.", 1, 1, 1, true)
-        GameTooltip:AddLine("Max bet: 1,000,000g (gold), 10,000g (silver), 100g (copper) - the /roll limit.", 0.7, 0.7, 0.7, true)
-        GameTooltip:Show()
-    end)
-    f.unitBtn:SetScript("OnLeave", GameTooltip_Hide)
 
     local checks = {
         { "Auto-join me when opening", "autoJoinHost" },
@@ -1115,7 +1096,7 @@ local function BuildSettings()
     resetPos:SetPoint("BOTTOM", 0, 44)
 
     local resetStats = MakeButton(f, "Reset Lifetime Stats", 228, 22, function()
-        StaticPopup_Show("PHANTOMGAMBLE_RESET_STATS")
+        StaticPopup_Show("DECENTGAMBLE_RESET_STATS")
     end)
     resetStats:SetPoint("BOTTOM", 0, 16)
 
@@ -1124,13 +1105,12 @@ local function BuildSettings()
         f.leaveBox:SetText(S.leaveWord)
         f.betBox:SetText(S.defaultBet)
         f.cdBox:SetText(S.countdown)
-        f.unitBtn:SetText(UNIT_LABEL[S.betUnits])
         f.scaleText:SetText(("%.2f"):format(S.scale or 1))
         for _, cb in ipairs(f.checks) do cb.Refresh() end
     end)
 end
 
-function PG:ToggleSettings()
+function DG:ToggleSettings()
     if not UI.main:IsShown() then UI.main:Show() end
     UI.settings:SetShown(not UI.settings:IsShown())
 end
@@ -1165,7 +1145,7 @@ local function SortedPlayers()
 end
 
 local function BuildStats()
-    local f = MakeWindow("PhantomGambleStats", 580, 420, "Lifetime Stats", true)
+    local f = MakeWindow("DecentGambleStats", 580, 420, "Lifetime Stats", true)
     UI.stats = f
     f:SetPoint("CENTER", 0, 0)
     f.view = "players"
@@ -1202,7 +1182,7 @@ local function BuildStats()
     end)
     f.viewBtn:SetPoint("LEFT", f.sortBtn, "RIGHT", 6, 0)
 
-    f.announceBtn = MakeButton(f, "Announce Top 5", 150, 22, function() PG:AnnounceTop() end)
+    f.announceBtn = MakeButton(f, "Announce Top 5", 150, 22, function() DG:AnnounceTop() end)
     f.announceBtn:SetPoint("LEFT", f.viewBtn, "RIGHT", 6, 0)
 
     f:SetScript("OnShow", function() UpdateStatsWindow() end)
@@ -1263,11 +1243,11 @@ function UpdateStatsWindow()
     f.list:SetData(data)
 end
 
-function PG:ToggleStats()
+function DG:ToggleStats()
     UI.stats:SetShown(not UI.stats:IsShown())
 end
 
-function PG:AnnounceTop()
+function DG:AnnounceTop()
     local ch = S.channel
     if not ChannelAvailable(ch) then
         Print(("You're not in a %s, can't announce."):format(CHANNEL_LABEL[ch]:lower()))
@@ -1288,7 +1268,7 @@ end
 -- Minimap button (no libraries needed)
 ---------------------------------------------------------------------------
 local function BuildMinimap()
-    local b = CreateFrame("Button", "PhantomGambleMinimapButton", Minimap)
+    local b = CreateFrame("Button", "DecentGambleMinimapButton", Minimap)
     UI.minimap = b
     b:SetSize(31, 31)
     b:SetFrameStrata("MEDIUM")
@@ -1323,11 +1303,11 @@ local function BuildMinimap()
     end)
     b:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
     b:SetScript("OnClick", function(_, button)
-        if button == "RightButton" then PG:ToggleStats() else PG:Toggle() end
+        if button == "RightButton" then DG:ToggleStats() else DG:Toggle() end
     end)
     b:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-        GameTooltip:AddLine(COLOR .. "phantom|rGamble")
+        GameTooltip:AddLine(COLOR .. "Decent|rGamble")
         GameTooltip:AddLine("Left-click: open game window", 1, 1, 1)
         GameTooltip:AddLine("Right-click: lifetime stats", 1, 1, 1)
         GameTooltip:AddLine("Drag: move button", 0.7, 0.7, 0.7)
@@ -1340,13 +1320,13 @@ end
 ---------------------------------------------------------------------------
 -- Init, slash commands
 ---------------------------------------------------------------------------
-function PG:Toggle()
+function DG:Toggle()
     UI.main:SetShown(not UI.main:IsShown())
     if UI.main:IsShown() then Refresh() end
 end
 
-StaticPopupDialogs["PHANTOMGAMBLE_RESET_STATS"] = {
-    text = "Reset ALL phantomGamble lifetime stats and game history?\nThis cannot be undone.",
+StaticPopupDialogs["DECENTGAMBLE_RESET_STATS"] = {
+    text = "Reset ALL DecentGamble lifetime stats and game history?\nThis cannot be undone.",
     button1 = YES, button2 = NO,
     OnAccept = function()
         wipe(DB.stats); wipe(DB.history)
@@ -1379,8 +1359,8 @@ local function MigrateDB()
 end
 
 local function InitDB()
-    PhantomGambleDB = PhantomGambleDB or {}
-    DB = PhantomGambleDB
+    DecentGambleDB = DecentGambleDB or {}
+    DB = DecentGambleDB
     DB.settings  = DB.settings or {}
     DB.stats     = DB.stats or {}
     DB.history   = DB.history or {}
@@ -1395,7 +1375,19 @@ local function InitDB()
     DB.totals.games  = DB.totals.games or 0
     DB.totals.copper = DB.totals.copper or 0
     if not CHANNEL_LABEL[S.channel] then S.channel = "PARTY" end
-    if not UNIT_VALUE[S.betUnits] then S.betUnits = "gold" end
+    S.betUnits = nil    -- old setting, no longer used
+end
+
+-- One-time import from the addon's old name (phantomGamble). Runs at login, once every
+-- addon is loaded, and only while DecentGamble has no stats of its own yet.
+local function AdoptOldData()
+    local old = rawget(_G, "PhantomGambleDB")
+    if type(old) ~= "table" or old == DecentGambleDB then return end
+    if next(DB.stats) or (DB.totals.games or 0) > 0 then return end
+    if not (old.stats and next(old.stats)) then return end
+    DecentGambleDB = old
+    InitDB()
+    Print("Imported your stats and settings from phantomGamble. You can now remove the old phantomGamble addon.")
 end
 
 -- Work out our own name. Prefers the full two-part name when the game gives it.
@@ -1427,7 +1419,7 @@ local function MergeCommand(rest)
     local a, b = rest:match("^(.-)%s*>%s*(.+)$")
     a, b = a and strtrim(a), b and strtrim(b)
     if not a or a == "" or not b or b == "" then
-        Print("Usage: /pg merge Old Name > New Name   (moves Old Name's stats into New Name)")
+        Print("Usage: /dg merge Old Name > New Name   (moves Old Name's stats into New Name)")
         return
     end
     local ka = FindStatKey(a)
@@ -1439,14 +1431,14 @@ local function MergeCommand(rest)
     end
 end
 
-SLASH_PHANTOMGAMBLE1 = "/pg"
-SLASH_PHANTOMGAMBLE2 = "/phantomgamble"
-SlashCmdList.PHANTOMGAMBLE = function(input)
+SLASH_DECENTGAMBLE1 = "/dg"
+SLASH_DECENTGAMBLE2 = "/decentgamble"
+SlashCmdList.DECENTGAMBLE = function(input)
     input = strtrim(input or "")
     local cmd, rest = input:match("^(%S*)%s*(.-)$")
     cmd = (cmd or ""):lower()
-    if cmd == "stats" then PG:ToggleStats()
-    elseif cmd == "config" or cmd == "settings" or cmd == "options" then PG:ToggleSettings()
+    if cmd == "stats" then DG:ToggleStats()
+    elseif cmd == "config" or cmd == "settings" or cmd == "options" then DG:ToggleSettings()
     elseif cmd == "merge" then MergeCommand(rest or "")
     elseif cmd == "reset" then
         S.pos = nil; UI.main:ClearAllPoints(); UI.main:SetPoint("CENTER", -150, 50); UI.main:Show()
@@ -1454,19 +1446,20 @@ SlashCmdList.PHANTOMGAMBLE = function(input)
     elseif cmd == "minimap" then
         S.showMinimap = not S.showMinimap; UI.minimap:SetShown(S.showMinimap)
     elseif cmd == "help" then
-        Print("/pg - toggle window | /pg stats | /pg config | /pg minimap | /pg reset")
-        Print("/pg merge Old Name > New Name - combine two stats entries for the same person")
+        Print("/dg - toggle window | /dg stats | /dg config | /dg minimap | /dg reset")
+        Print("/dg merge Old Name > New Name - combine two stats entries for the same person")
     else
-        PG:Toggle()
+        DG:Toggle()
     end
 end
 
-PG:RegisterEvent("ADDON_LOADED")
-PG:RegisterEvent("PLAYER_LOGIN")
-PG:SetScript("OnEvent", function(self, event, ...)
+DG:RegisterEvent("ADDON_LOADED")
+DG:RegisterEvent("PLAYER_LOGIN")
+DG:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
         if ... == ADDON_NAME then InitDB(); self:UnregisterEvent("ADDON_LOADED") end
     elseif event == "PLAYER_LOGIN" then
+        AdoptOldData()
         InitSelf()
         BuildMain(); BuildSettings(); BuildStats(); BuildMinimap()
         ApplyScale()
@@ -1476,7 +1469,7 @@ PG:SetScript("OnEvent", function(self, event, ...)
         for _, evs in pairs(CHANNEL_EVENTS) do
             for ev in pairs(evs) do self:RegisterEvent(ev) end
         end
-        Print("loaded. Type /pg to play, /pg help for commands.")
+        Print("loaded. Type /dg to play, /dg help for commands.")
     elseif event == "CHAT_MSG_SYSTEM" then
         OnSystem((...))
     else
