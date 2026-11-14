@@ -1256,12 +1256,16 @@ function DG:AnnounceTop()
     local list = SortedPlayers()
     table.sort(list, function(a, b) return a.s.net > b.s.net end)
     if #list == 0 then Print("No stats yet.") return end
-    SendChatMessage(PREFIX .. " Lifetime leaderboard (net gold):", ch)
+    local entries = {}
     for i = 1, math.min(5, #list) do
         local s = list[i].s
         local sign = s.net > 0 and "+" or ""
-        SendChatMessage(("%d. %s %s%s (%d-%d)"):format(i, list[i].name, sign, Money(s.net), s.wins, s.losses), ch)
+        entries[#entries + 1] = ("%d. %s %s%s (%d-%d)"):format(
+            i, list[i].name, sign, Money(s.net), s.wins, s.losses)
     end
+    local message = PREFIX .. " Lifetime leaderboard: " .. table.concat(entries, "; ")
+    if #message > 255 then message = message:sub(1, 252) .. "..." end
+    SendChatMessage(message, ch)
 end
 
 ---------------------------------------------------------------------------
