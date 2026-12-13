@@ -1185,6 +1185,9 @@ local function BuildStats()
     f.announceBtn = MakeButton(f, "Announce Top 5", 150, 22, function() DG:AnnounceTop() end)
     f.announceBtn:SetPoint("LEFT", f.viewBtn, "RIGHT", 6, 0)
 
+    f.announceLosersBtn = MakeButton(f, "Announce Biggest Losers", 190, 22, function() DG:AnnounceBiggestLosers() end)
+    f.announceLosersBtn:SetPoint("TOPLEFT", f.sortBtn, "BOTTOMLEFT", 0, -6)
+
     f:SetScript("OnShow", function() UpdateStatsWindow() end)
 end
 
@@ -1264,6 +1267,35 @@ function DG:AnnounceTop()
             i, list[i].name, sign, Money(s.net), s.wins, s.losses)
     end
     local message = PREFIX .. " Lifetime leaderboard: " .. table.concat(entries, "; ")
+    if #message > 255 then message = message:sub(1, 252) .. "..." end
+    SendChatMessage(message, ch)
+end
+
+function DG:AnnounceBiggestLosers()
+    local ch = S.channel
+    if not ChannelAvailable(ch) then
+        Print(("You're not in a %s, can't announce."):format(CHANNEL_LABEL[ch]:lower()))
+        return
+    end
+    local list = SortedPlayers()
+    table.sort(list, function(a, b)
+        if a.s.net == b.s.net then return a.name < b.name end
+        return a.s.net < b.s.net
+    end)
+    local losers = {}
+    for _, entry in ipairs(list) do
+        if (entry.s.net or 0) < 0 then
+            losers[#losers + 1] = entry
+        end
+    end
+    if #losers == 0 then Print("No players have a lifetime net loss.") return end
+    local entries = {}
+    for i = 1, math.min(5, #losers) do
+        local s = losers[i].s
+        entries[#entries + 1] = ("%d. %s %s (%d-%d)"):format(
+            i, losers[i].name, Money(s.net), s.wins, s.losses)
+    end
+    local message = PREFIX .. " Biggest lifetime losers: " .. table.concat(entries, "; ")
     if #message > 255 then message = message:sub(1, 252) .. "..." end
     SendChatMessage(message, ch)
 end

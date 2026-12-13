@@ -38,8 +38,8 @@ reset window position, reset lifetime stats.
 
 ## Lifetime stats
 **Lifetime Stats** button (or right-click minimap, or `/dg stats`): net gold, total won, total lost
-and W-L for every player you've hosted, sortable, plus a recent-games log and an
-**Announce Top 5** button. Stats are saved account-wide in `DecentGambleDB`.
+and W-L for every player you've hosted, sortable, plus a recent-games log, an
+**Announce Top 5** button, and an **Announce Biggest Losers** button. The loser announcement lists up to five players with negative lifetime net gold, worst net first. Stats are saved account-wide in `DecentGambleDB`.
 
 ## Silver & copper bets
 Leave silver and copper blank and nothing mentions them. If you fill them in, rolls count in the
